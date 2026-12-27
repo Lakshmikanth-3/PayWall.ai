@@ -11,6 +11,7 @@ import time
 import uuid
 from datetime import date, datetime, timedelta
 from typing import List, Tuple
+from sqlalchemy import func, update
 from sqlalchemy.orm import Session
 
 from app import models, schemas
@@ -26,6 +27,25 @@ def _reset_daily_spend_if_needed(agent: models.Agent, db: Session):
         agent.daily_spent = 0.0
         agent.last_reset_date = today
         db.commit()
+
+
+def reserve_daily_budget(agent: models.Agent, amount: float, db: Session) -> bool:
+    """
+    Add amount to today's spend, but only if it still fits the daily limit.
+
+    The policy check reads daily_spent before the slow LLM call, so another
+    purchase can be approved in between. Doing the check and the write in one
+    UPDATE lets the database settle that race. Returns False if it no longer fits.
+    """
+    new_total = func.coalesce(models.Agent.daily_spent, 0) + amount
+    result = db.execute(
+        update(models.Agent)
+        .where(models.Agent.id == agent.id, new_total <= models.Agent.daily_limit)
+        .values(daily_spent=new_total)
+        .execution_options(synchronize_session=False)
+    )
+    db.expire(agent, ["daily_spent"])
+    return result.rowcount == 1
 
 
 def _run_policy_checks(
@@ -237,6 +257,11 @@ def evaluate(
     decision, llm_failed_closed = decide(
         risk_score, violations, hard_violation, llm_used, intent_score, req.amount, agent, merchant,
     )
+    if decision == schemas.Decision.ALLOW and not reserve_daily_budget(agent, req.amount, db):
+        violations.append("Daily budget was used by another purchase during this check")
+        hard_violation = True
+        decision = schemas.Decision.BLOCK
+
     if hard_violation:
         reasoning = "; ".join(violations)
     elif llm_failed_closed:
@@ -295,11 +320,6 @@ def evaluate(
         attributed_to="Upsell Agent" if req.is_upsell else None,
     )
     db.add(txn)
-
-    # Update daily spend if ALLOW
-    if decision == schemas.Decision.ALLOW:
-        agent.daily_spent = (agent.daily_spent or 0) + req.amount
-        db.add(agent)
 
     # Audit log
     audit = models.AuditLog(

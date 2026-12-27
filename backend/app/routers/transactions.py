@@ -5,7 +5,7 @@ from typing import Optional
 from datetime import datetime
 from app import models, schemas
 from app.database import get_db
-from app.engine import evaluate, _run_policy_checks, _reset_daily_spend_if_needed
+from app.engine import evaluate, reserve_daily_budget, _run_policy_checks, _reset_daily_spend_if_needed
 from app import payments
 from app.upsell_agent import propose_upsell
 
@@ -85,6 +85,9 @@ def human_review(
         )
         _, recheck_violations = _run_policy_checks(agent, merchant, recheck_req)
 
+        if not recheck_violations and not reserve_daily_budget(agent, t.amount, db):
+            recheck_violations = ["Daily budget was used by another purchase during this check"]
+
         if recheck_violations:
             t.decision = "BLOCK"
             t.payment_status = "BLOCKED_ON_RECHECK"
@@ -97,7 +100,6 @@ def human_review(
             ))
         else:
             t.decision = "ALLOW"
-            agent.daily_spent = (agent.daily_spent or 0) + t.amount
 
             order_id, payment_status = payments.create_order(
                 amount_inr=t.amount,
